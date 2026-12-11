@@ -6,6 +6,10 @@ Nine small steps. Every step has the same four parts:
 - **Theory:** only what you need for this step, explained simply
 - **Code:** the shape to write, with comments for each line you fill in
 - **Check:** how to prove it works before moving on
+- **Show the code:** the full, tested code for the step, folded away. Try writing it from the
+  outline first, then open it to compare (or to copy, when you're stuck). Every step's code
+  was compiled and run on Go 1.26, and the complete final files are in the
+  [Appendix](#appendix-the-complete-phase-1-code) at the end.
 
 **Rule: don't start a step until the previous step's Check passes.** Commit after every step
 (`git add -A && git commit -m "Phase 1 step N: ..."`). Small commits = easy to undo a mistake.
@@ -215,6 +219,78 @@ func (s *MemoryStore) List() []Expense {
 }
 ```
 
+<details>
+<summary><b>Show the code for Step 1</b></summary>
+
+`internal/store/memory.go`
+
+```go
+package store
+
+import (
+	"cmp"
+	"slices"
+	"sync"
+	"time"
+)
+
+// Expense is one spending record.
+type Expense struct {
+	ID          int64     `json:"id"`
+	AmountPaise int64     `json:"amount_paise"` // ₹249.50 is stored as 24950
+	Note        string    `json:"note"`
+	SpentOn     string    `json:"spent_on"` // "2026-11-24"
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+// MemoryStore keeps expenses in a map. It is safe to use from many goroutines.
+type MemoryStore struct {
+	mu       sync.RWMutex      // protects nextID and expenses
+	nextID   int64             // the last ID handed out
+	expenses map[int64]Expense // ID → expense
+}
+
+// NewMemoryStore builds an empty store. mu and nextID start at their zero values.
+func NewMemoryStore() *MemoryStore {
+	return &MemoryStore{
+		expenses: make(map[int64]Expense),
+	}
+}
+
+// Create saves a new expense and returns it with its ID and CreatedAt filled in.
+func (s *MemoryStore) Create(e Expense) Expense {
+	s.mu.Lock() // writing: nobody else may read or write right now
+	defer s.mu.Unlock()
+
+	s.nextID++
+	e.ID = s.nextID
+	e.CreatedAt = time.Now()
+	s.expenses[e.ID] = e
+	return e
+}
+
+// List returns every expense, sorted by ID. It never returns nil.
+func (s *MemoryStore) List() []Expense {
+	s.mu.RLock() // reading: other readers may read at the same time
+	defer s.mu.RUnlock()
+
+	list := make([]Expense, 0, len(s.expenses))
+	for _, e := range s.expenses {
+		list = append(list, e)
+	}
+	// Map order is random, so sort to give a stable order.
+	slices.SortFunc(list, func(a, b Expense) int {
+		return cmp.Compare(a.ID, b.ID)
+	})
+	return list
+}
+```
+
+Notice the pairs: **`Lock` goes with `Unlock`, `RLock` goes with `RUnlock`.** Mixing them
+(`RLock` then `Unlock`) crashes with `fatal error: sync: Unlock of unlocked RWMutex`.
+
+</details>
+
 ### Check
 Temporarily replace the body of `main()` in `cmd/api/main.go`:
 
@@ -227,6 +303,28 @@ fmt.Println(st.List())
 
 `go run ./cmd/api` should print two expenses with IDs **1 and 2**, in that order.
 Also run `go vet ./...`; it should print nothing.
+
+<details>
+<summary><b>Show the full temporary <code>main.go</code></b></summary>
+
+```go
+package main
+
+import (
+	"fmt"
+
+	"expense-tracker/internal/store"
+)
+
+func main() {
+	st := store.NewMemoryStore()
+	st.Create(store.Expense{AmountPaise: 24950, Note: "lunch", SpentOn: "2026-11-24"})
+	st.Create(store.Expense{AmountPaise: 15000, Note: "taxi", SpentOn: "2026-11-24"})
+	fmt.Println(st.List())
+}
+```
+
+</details>
 
 ---
 
@@ -266,6 +364,45 @@ func (s *MemoryStore) Delete(id int64) error {
 	// 3. delete(s.expenses, id); return nil
 }
 ```
+
+<details>
+<summary><b>Show the code for Step 2</b></summary>
+
+Add `"errors"` to the imports in `memory.go`, then add:
+
+```go
+// ErrNotFound is returned when no expense has the requested ID.
+var ErrNotFound = errors.New("expense not found")
+
+// Get returns one expense, or ErrNotFound.
+func (s *MemoryStore) Get(id int64) (Expense, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock() // RLock pairs with RUnlock
+
+	e, ok := s.expenses[id] // ok is false when id is not in the map
+	if !ok {
+		return Expense{}, ErrNotFound
+	}
+	return e, nil
+}
+
+// Delete removes an expense, or returns ErrNotFound.
+func (s *MemoryStore) Delete(id int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, ok := s.expenses[id]; !ok {
+		return ErrNotFound
+	}
+	delete(s.expenses, id)
+	return nil
+}
+```
+
+`if _, ok := s.expenses[id]; !ok` is the short form of two lines: do the lookup, then check
+`ok`. The `_` throws away the expense itself because Delete doesn't need it.
+
+</details>
 
 ### Check
 Add to the temporary `main`:
@@ -307,6 +444,29 @@ func (s *MemoryStore) Update(id int64, e Expense) (Expense, error) {
 	// 4. save e in the map; return e, nil
 }
 ```
+
+<details>
+<summary><b>Show the code for Step 3</b></summary>
+
+```go
+// Update replaces an expense's fields but keeps its ID and CreatedAt.
+func (s *MemoryStore) Update(id int64, e Expense) (Expense, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	// Read the map directly. Calling s.Get here would try to lock again: deadlock.
+	old, ok := s.expenses[id]
+	if !ok {
+		return Expense{}, ErrNotFound
+	}
+	e.ID = old.ID
+	e.CreatedAt = old.CreatedAt
+	s.expenses[id] = e
+	return e, nil
+}
+```
+
+</details>
 
 ### Check
 ```go
@@ -380,6 +540,57 @@ func main() {
 	log.Fatal(srv.ListenAndServe())   // blocks forever; only returns on an error
 }
 ```
+
+<details>
+<summary><b>Show the code for Step 4</b></summary>
+
+`internal/httpapi/health.go` (delete `hello.go`)
+
+```go
+package httpapi
+
+import "net/http"
+
+func handleHealth(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	w.Write([]byte(`{"status":"ok"}`))
+}
+
+// Temporary: Step 5 moves this onto the Server struct.
+func Routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", handleHealth)
+	return mux
+}
+```
+
+`cmd/api/main.go`
+
+```go
+package main
+
+import (
+	"log"
+	"net/http"
+	"time"
+
+	"expense-tracker/internal/httpapi"
+)
+
+func main() {
+	srv := &http.Server{
+		Addr:              ":8080",
+		Handler:           httpapi.Routes(),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	log.Printf("listening on %s", srv.Addr)
+	log.Fatal(srv.ListenAndServe())
+}
+```
+
+</details>
 
 ### Check
 Start it with `go run ./cmd/api`, then in a **second terminal**:
@@ -465,6 +676,108 @@ and delete the temporary `Routes()` from `health.go`.
 
 In `main`: `st := store.NewMemoryStore()` → `api := httpapi.NewServer(st)` → `Handler: api.Routes()`.
 
+<details>
+<summary><b>Show the code for Step 5</b></summary>
+
+`internal/httpapi/json.go`
+
+```go
+package httpapi
+
+import (
+	"encoding/json"
+	"log"
+	"net/http"
+)
+
+// writeJSON sends data as JSON with the given status code.
+// Order matters: headers, then status, then body.
+func writeJSON(w http.ResponseWriter, status int, data any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status) // use the status passed in, not a fixed 200
+	if err := json.NewEncoder(w).Encode(data); err != nil {
+		// The status is already sent, so all we can do is log it.
+		log.Printf("writeJSON: %v", err)
+	}
+}
+
+// writeError sends {"error": msg} with the given status code.
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+```
+
+`internal/httpapi/server.go`
+
+```go
+package httpapi
+
+import (
+	"net/http"
+
+	"expense-tracker/internal/store"
+)
+
+// Server holds what the handlers need. Handlers are methods on it.
+type Server struct {
+	expenses *store.MemoryStore // package name + type name
+}
+
+func NewServer(expenses *store.MemoryStore) *Server {
+	return &Server{expenses: expenses}
+}
+
+// Routes connects every method + path to its handler.
+func (s *Server) Routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", handleHealth)
+	return mux
+}
+```
+
+`internal/httpapi/health.go` (the temporary `Routes()` is gone)
+
+```go
+package httpapi
+
+import "net/http"
+
+func handleHealth(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+```
+
+`cmd/api/main.go` (this is its final form)
+
+```go
+package main
+
+import (
+	"log"
+	"net/http"
+	"time"
+
+	"expense-tracker/internal/httpapi"
+	"expense-tracker/internal/store"
+)
+
+func main() {
+	st := store.NewMemoryStore()
+	api := httpapi.NewServer(st)
+
+	srv := &http.Server{
+		Addr:              ":8080",
+		Handler:           api.Routes(),
+		ReadHeaderTimeout: 5 * time.Second, // stops very slow clients holding a connection forever
+	}
+
+	log.Printf("listening on %s", srv.Addr)
+	log.Fatal(srv.ListenAndServe()) // blocks; only returns on an error
+}
+```
+
+</details>
+
 ### Check
 Same `curl -i localhost:8080/health` as Step 4, same result. (A refactor that changes nothing
 visible is a successful refactor.)
@@ -521,6 +834,79 @@ func (s *Server) handleListExpenses(w http.ResponseWriter, r *http.Request) {
 }
 ```
 Register both in `Routes()`: `"POST /expenses"` and `"GET /expenses"`.
+
+<details>
+<summary><b>Show the code for Step 6</b></summary>
+
+Add to `json.go`:
+
+```go
+// readJSON decodes the request body into dst.
+// It caps the body at 1 MB and rejects fields dst doesn't have.
+func readJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20) // 1 MB
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	return dec.Decode(dst)
+}
+```
+
+New file `internal/httpapi/expenses.go`:
+
+```go
+package httpapi
+
+import (
+	"net/http"
+
+	"expense-tracker/internal/store"
+)
+
+// expenseRequest is what the client may send. The server sets id and created_at.
+type expenseRequest struct {
+	AmountPaise int64  `json:"amount_paise"`
+	Note        string `json:"note"`
+	SpentOn     string `json:"spent_on"`
+}
+
+// toExpense copies the allowed fields into a store.Expense.
+func (req expenseRequest) toExpense() store.Expense {
+	return store.Expense{
+		AmountPaise: req.AmountPaise,
+		Note:        req.Note,
+		SpentOn:     req.SpentOn,
+	}
+}
+
+// POST /expenses
+func (s *Server) handleCreateExpense(w http.ResponseWriter, r *http.Request) {
+	var req expenseRequest
+	if err := readJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return // never forget this return
+	}
+
+	created := s.expenses.Create(req.toExpense())
+	writeJSON(w, http.StatusCreated, created)
+}
+
+// GET /expenses
+func (s *Server) handleListExpenses(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.expenses.List())
+}
+```
+
+In `Routes()`, below the health line:
+
+```go
+	mux.HandleFunc("POST /expenses", s.handleCreateExpense)
+	mux.HandleFunc("GET /expenses", s.handleListExpenses)
+```
+
+`&req` passes the **address** of `req`, so `Decode` can fill in the struct you own. Passing
+`req` itself would hand `Decode` a copy, and your `req` would stay empty.
+
+</details>
 
 ### Check
 ```bash
@@ -592,6 +978,100 @@ func (s *Server) handleDeleteExpense(w http.ResponseWriter, r *http.Request) {
 ```
 Register `"GET /expenses/{id}"`, `"PUT /expenses/{id}"` and `"DELETE /expenses/{id}"`.
 
+<details>
+<summary><b>Show the code for Step 7</b></summary>
+
+Add `"errors"` and `"strconv"` to the imports in `expenses.go`, then add:
+
+```go
+// parseID reads {id} from the path and turns it into a number.
+func parseID(r *http.Request) (int64, error) {
+	return strconv.ParseInt(r.PathValue("id"), 10, 64)
+}
+
+// GET /expenses/{id}
+func (s *Server) handleGetExpense(w http.ResponseWriter, r *http.Request) {
+	id, err := parseID(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+
+	e, err := s.expenses.Get(id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "expense not found")
+		return
+	}
+	if err != nil { // any other error: our fault → 500 (matters once there's a database)
+		writeError(w, http.StatusInternalServerError, "something went wrong")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, e)
+}
+
+// PUT /expenses/{id}
+func (s *Server) handleUpdateExpense(w http.ResponseWriter, r *http.Request) {
+	id, err := parseID(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+
+	var req expenseRequest
+	if err := readJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	updated, err := s.expenses.Update(id, req.toExpense())
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "expense not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "something went wrong")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, updated)
+}
+
+// DELETE /expenses/{id}
+func (s *Server) handleDeleteExpense(w http.ResponseWriter, r *http.Request) {
+	id, err := parseID(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+
+	err = s.expenses.Delete(id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "expense not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "something went wrong")
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent) // 204: success, no body
+}
+```
+
+In `Routes()`:
+
+```go
+	mux.HandleFunc("GET /expenses/{id}", s.handleGetExpense)
+	mux.HandleFunc("PUT /expenses/{id}", s.handleUpdateExpense)
+	mux.HandleFunc("DELETE /expenses/{id}", s.handleDeleteExpense)
+```
+
+Note `err = s.expenses.Delete(id)` uses `=`, not `:=`: `err` already exists from `parseID`,
+and `:=` only works when at least one name on the left is new.
+
+</details>
+
 ### Check
 After creating one expense:
 
@@ -635,6 +1115,53 @@ if msg := req.validate(); msg != "" {
 	return
 }
 ```
+
+<details>
+<summary><b>Show the code for Step 8</b></summary>
+
+Add `"time"` and `"unicode/utf8"` to the imports in `expenses.go`, then add:
+
+```go
+// validate returns "" when the request is fine, otherwise a message for the client.
+func (req expenseRequest) validate() string {
+	if req.AmountPaise <= 0 {
+		return "amount_paise must be greater than 0"
+	}
+	if utf8.RuneCountInString(req.Note) > 200 { // characters, not bytes
+		return "note must be at most 200 characters"
+	}
+	if req.SpentOn == "" {
+		return "spent_on is required"
+	}
+	if _, err := time.Parse(time.DateOnly, req.SpentOn); err != nil {
+		return "spent_on must be a date in YYYY-MM-DD format"
+	}
+	return ""
+}
+```
+
+The create handler with validation in place (do the same in the update handler, right after
+its `readJSON`):
+
+```go
+// POST /expenses
+func (s *Server) handleCreateExpense(w http.ResponseWriter, r *http.Request) {
+	var req expenseRequest
+	if err := readJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if msg := req.validate(); msg != "" {
+		writeError(w, http.StatusBadRequest, msg)
+		return
+	}
+
+	created := s.expenses.Create(req.toExpense())
+	writeJSON(w, http.StatusCreated, created)
+}
+```
+
+</details>
 
 ### Check
 | Body | Expected |
@@ -698,7 +1225,8 @@ Content-Type: application/json
 ```bash
 for i in $(seq 1 50); do curl -s -o /dev/null -X POST localhost:8080/expenses -H 'Content-Type: application/json' -d '{"amount_paise":100,"note":"x","spent_on":"2026-11-24"}' & done; wait
 ```
-Then `curl localhost:8080/expenses` and check that the IDs run 1–50 with no gaps or duplicates (with the lock in place).
+Then `curl localhost:8080/expenses` and check that you get 50 expenses with 50 different IDs
+(1–50 on a freshly started server), with the lock in place.
 
 ### Finish
 - [ ] Every Check above passes
@@ -708,3 +1236,415 @@ Then `curl localhost:8080/expenses` and check that the IDs run 1–50 with no ga
 - [ ] Committed
 
 Then say **"review phase 1"**.
+
+---
+
+## Appendix: the complete Phase 1 code
+
+Every file as it should look when Phase 1 is finished. This exact code was built and run on
+Go 1.26: `go vet` is clean, every Check in this guide passes, and 50 parallel POSTs under
+`go run -race` gave 50 unique IDs with no race warnings.
+
+Files: `cmd/api/main.go`, `internal/store/memory.go`, `internal/httpapi/server.go`,
+`internal/httpapi/json.go`, `internal/httpapi/health.go`, `internal/httpapi/expenses.go`.
+(`hello.go` from Phase 0 is deleted.)
+
+### `cmd/api/main.go`
+
+<details>
+<summary><b>Show <code>cmd/api/main.go</code></b></summary>
+
+```go
+package main
+
+import (
+	"log"
+	"net/http"
+	"time"
+
+	"expense-tracker/internal/httpapi"
+	"expense-tracker/internal/store"
+)
+
+func main() {
+	st := store.NewMemoryStore()
+	api := httpapi.NewServer(st)
+
+	srv := &http.Server{
+		Addr:              ":8080",
+		Handler:           api.Routes(),
+		ReadHeaderTimeout: 5 * time.Second, // stops very slow clients holding a connection forever
+	}
+
+	log.Printf("listening on %s", srv.Addr)
+	log.Fatal(srv.ListenAndServe()) // blocks; only returns on an error
+}
+```
+
+</details>
+
+### `internal/store/memory.go`
+
+<details>
+<summary><b>Show <code>internal/store/memory.go</code></b></summary>
+
+```go
+package store
+
+import (
+	"cmp"
+	"errors"
+	"slices"
+	"sync"
+	"time"
+)
+
+// ErrNotFound is returned when no expense has the requested ID.
+var ErrNotFound = errors.New("expense not found")
+
+// Expense is one spending record.
+type Expense struct {
+	ID          int64     `json:"id"`
+	AmountPaise int64     `json:"amount_paise"` // ₹249.50 is stored as 24950
+	Note        string    `json:"note"`
+	SpentOn     string    `json:"spent_on"` // "2026-11-24"
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+// MemoryStore keeps expenses in a map. It is safe to use from many goroutines.
+type MemoryStore struct {
+	mu       sync.RWMutex      // protects nextID and expenses
+	nextID   int64             // the last ID handed out
+	expenses map[int64]Expense // ID → expense
+}
+
+// NewMemoryStore builds an empty store. mu and nextID start at their zero values.
+func NewMemoryStore() *MemoryStore {
+	return &MemoryStore{
+		expenses: make(map[int64]Expense),
+	}
+}
+
+// Create saves a new expense and returns it with its ID and CreatedAt filled in.
+func (s *MemoryStore) Create(e Expense) Expense {
+	s.mu.Lock() // writing: nobody else may read or write right now
+	defer s.mu.Unlock()
+
+	s.nextID++
+	e.ID = s.nextID
+	e.CreatedAt = time.Now()
+	s.expenses[e.ID] = e
+	return e
+}
+
+// List returns every expense, sorted by ID. It never returns nil.
+func (s *MemoryStore) List() []Expense {
+	s.mu.RLock() // reading: other readers may read at the same time
+	defer s.mu.RUnlock()
+
+	list := make([]Expense, 0, len(s.expenses))
+	for _, e := range s.expenses {
+		list = append(list, e)
+	}
+	// Map order is random, so sort to give a stable order.
+	slices.SortFunc(list, func(a, b Expense) int {
+		return cmp.Compare(a.ID, b.ID)
+	})
+	return list
+}
+
+// Get returns one expense, or ErrNotFound.
+func (s *MemoryStore) Get(id int64) (Expense, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	e, ok := s.expenses[id] // ok is false when id is not in the map
+	if !ok {
+		return Expense{}, ErrNotFound
+	}
+	return e, nil
+}
+
+// Update replaces an expense's fields but keeps its ID and CreatedAt.
+func (s *MemoryStore) Update(id int64, e Expense) (Expense, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	// Read the map directly. Calling s.Get here would try to lock again: deadlock.
+	old, ok := s.expenses[id]
+	if !ok {
+		return Expense{}, ErrNotFound
+	}
+	e.ID = old.ID
+	e.CreatedAt = old.CreatedAt
+	s.expenses[id] = e
+	return e, nil
+}
+
+// Delete removes an expense, or returns ErrNotFound.
+func (s *MemoryStore) Delete(id int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, ok := s.expenses[id]; !ok {
+		return ErrNotFound
+	}
+	delete(s.expenses, id)
+	return nil
+}
+```
+
+</details>
+
+### `internal/httpapi/server.go`
+
+<details>
+<summary><b>Show <code>internal/httpapi/server.go</code></b></summary>
+
+```go
+package httpapi
+
+import (
+	"net/http"
+
+	"expense-tracker/internal/store"
+)
+
+// Server holds what the handlers need. Handlers are methods on it.
+type Server struct {
+	expenses *store.MemoryStore
+}
+
+func NewServer(expenses *store.MemoryStore) *Server {
+	return &Server{expenses: expenses}
+}
+
+// Routes connects every method + path to its handler.
+func (s *Server) Routes() http.Handler {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /health", handleHealth)
+
+	mux.HandleFunc("POST /expenses", s.handleCreateExpense)
+	mux.HandleFunc("GET /expenses", s.handleListExpenses)
+	mux.HandleFunc("GET /expenses/{id}", s.handleGetExpense)
+	mux.HandleFunc("PUT /expenses/{id}", s.handleUpdateExpense)
+	mux.HandleFunc("DELETE /expenses/{id}", s.handleDeleteExpense)
+
+	return mux
+}
+```
+
+</details>
+
+### `internal/httpapi/json.go`
+
+<details>
+<summary><b>Show <code>internal/httpapi/json.go</code></b></summary>
+
+```go
+package httpapi
+
+import (
+	"encoding/json"
+	"log"
+	"net/http"
+)
+
+// writeJSON sends data as JSON with the given status code.
+// Order matters: headers, then status, then body.
+func writeJSON(w http.ResponseWriter, status int, data any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(data); err != nil {
+		// The status is already sent, so all we can do is log it.
+		log.Printf("writeJSON: %v", err)
+	}
+}
+
+// writeError sends {"error": msg} with the given status code.
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+// readJSON decodes the request body into dst.
+// It caps the body at 1 MB and rejects fields dst doesn't have.
+func readJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20) // 1 MB
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	return dec.Decode(dst)
+}
+```
+
+</details>
+
+### `internal/httpapi/health.go`
+
+<details>
+<summary><b>Show <code>internal/httpapi/health.go</code></b></summary>
+
+```go
+package httpapi
+
+import "net/http"
+
+func handleHealth(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+```
+
+</details>
+
+### `internal/httpapi/expenses.go`
+
+<details>
+<summary><b>Show <code>internal/httpapi/expenses.go</code></b></summary>
+
+```go
+package httpapi
+
+import (
+	"errors"
+	"net/http"
+	"strconv"
+	"time"
+	"unicode/utf8"
+
+	"expense-tracker/internal/store"
+)
+
+// expenseRequest is what the client may send. The server sets id and created_at.
+type expenseRequest struct {
+	AmountPaise int64  `json:"amount_paise"`
+	Note        string `json:"note"`
+	SpentOn     string `json:"spent_on"`
+}
+
+// validate returns "" when the request is fine, otherwise a message for the client.
+func (req expenseRequest) validate() string {
+	if req.AmountPaise <= 0 {
+		return "amount_paise must be greater than 0"
+	}
+	if utf8.RuneCountInString(req.Note) > 200 { // characters, not bytes
+		return "note must be at most 200 characters"
+	}
+	if req.SpentOn == "" {
+		return "spent_on is required"
+	}
+	if _, err := time.Parse(time.DateOnly, req.SpentOn); err != nil {
+		return "spent_on must be a date in YYYY-MM-DD format"
+	}
+	return ""
+}
+
+// toExpense copies the allowed fields into a store.Expense.
+func (req expenseRequest) toExpense() store.Expense {
+	return store.Expense{
+		AmountPaise: req.AmountPaise,
+		Note:        req.Note,
+		SpentOn:     req.SpentOn,
+	}
+}
+
+// parseID reads {id} from the path and turns it into a number.
+func parseID(r *http.Request) (int64, error) {
+	return strconv.ParseInt(r.PathValue("id"), 10, 64)
+}
+
+// POST /expenses
+func (s *Server) handleCreateExpense(w http.ResponseWriter, r *http.Request) {
+	var req expenseRequest
+	if err := readJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if msg := req.validate(); msg != "" {
+		writeError(w, http.StatusBadRequest, msg)
+		return
+	}
+
+	created := s.expenses.Create(req.toExpense())
+	writeJSON(w, http.StatusCreated, created)
+}
+
+// GET /expenses
+func (s *Server) handleListExpenses(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.expenses.List())
+}
+
+// GET /expenses/{id}
+func (s *Server) handleGetExpense(w http.ResponseWriter, r *http.Request) {
+	id, err := parseID(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+
+	e, err := s.expenses.Get(id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "expense not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "something went wrong")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, e)
+}
+
+// PUT /expenses/{id}
+func (s *Server) handleUpdateExpense(w http.ResponseWriter, r *http.Request) {
+	id, err := parseID(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+
+	var req expenseRequest
+	if err := readJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if msg := req.validate(); msg != "" {
+		writeError(w, http.StatusBadRequest, msg)
+		return
+	}
+
+	updated, err := s.expenses.Update(id, req.toExpense())
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "expense not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "something went wrong")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, updated)
+}
+
+// DELETE /expenses/{id}
+func (s *Server) handleDeleteExpense(w http.ResponseWriter, r *http.Request) {
+	id, err := parseID(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+
+	err = s.expenses.Delete(id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "expense not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "something went wrong")
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent) // 204: success, no body
+}
+```
+
+</details>
